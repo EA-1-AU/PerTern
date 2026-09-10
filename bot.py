@@ -1190,28 +1190,53 @@ class SummaryView(discord.ui.View):
 
 # ── Summary message (persistent, edited each scan) ───────────────────────────
 
+# _update_summary is fired off (often as a background task) after every job
+# a user marks — browsing quickly can launch several calls at once. Without
+# serializing them, concurrent calls race on the same stored message id, and
+# any transient edit error (not just the message being gone) used to fall
+# through to creating a brand-new message — so a burst of clicks could spawn
+# a cascade of duplicate summary messages. A lock + coalescing flag collapses
+# a burst into one run, and only a real NotFound triggers a replacement.
+_summary_lock          = asyncio.Lock()
+_summary_rerun_needed  = False
+_summary_pending_count = 0
+
+
 async def _update_summary(new_count: int = 0):
     """Create or edit the one persistent summary DM message."""
-    cats = _db_unreviewed_by_category()
-    em   = _make_summary_embed(cats, new_count)
-    view = SummaryView(cats)
+    global _summary_rerun_needed, _summary_pending_count
 
-    stored_id = db.get_bot_state(_SUMMARY_MSG_KEY)
-    dm = await _get_dm()
+    if _summary_lock.locked():
+        _summary_rerun_needed  = True
+        _summary_pending_count = max(_summary_pending_count, new_count)
+        return
 
-    if stored_id:
-        try:
-            msg = await dm.fetch_message(int(stored_id))
-            await msg.edit(embed=em, view=view)
-            return
-        except discord.NotFound:
-            pass
-        except Exception as e:
-            log.warning("Summary edit failed: %s", e)
+    async with _summary_lock:
+        while True:
+            cats = _db_unreviewed_by_category()
+            em   = _make_summary_embed(cats, new_count)
+            view = SummaryView(cats)
 
-    # Create new summary message
-    msg = await dm.send(embed=em, view=view)
-    db.set_bot_state(_SUMMARY_MSG_KEY, str(msg.id))
+            stored_id = db.get_bot_state(_SUMMARY_MSG_KEY)
+            dm = await _get_dm()
+
+            if stored_id:
+                try:
+                    msg = await dm.fetch_message(int(stored_id))
+                    await msg.edit(embed=em, view=view)
+                except discord.NotFound:
+                    msg = await dm.send(embed=em, view=view)
+                    db.set_bot_state(_SUMMARY_MSG_KEY, str(msg.id))
+                except Exception as e:
+                    log.warning("Summary update failed: %s", e)
+            else:
+                msg = await dm.send(embed=em, view=view)
+                db.set_bot_state(_SUMMARY_MSG_KEY, str(msg.id))
+
+            if not _summary_rerun_needed:
+                break
+            _summary_rerun_needed = False
+            new_count, _summary_pending_count = _summary_pending_count, 0
 
 
 # ── Core scan ─────────────────────────────────────────────────────────────────
