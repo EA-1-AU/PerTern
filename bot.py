@@ -4,7 +4,11 @@ Scrapes 310+ companies and DMs matching internships directly to you.
 
 .env variables:
   DISCORD_TOKEN            — your bot token
-  MY_DISCORD_USER_ID       — your Discord user ID
+  MY_DISCORD_USER_ID       — your Discord user ID (bot owner — gets the DM feed/digests)
+  EXTRA_DISCORD_USER_IDS   — comma-separated Discord user IDs of additional people
+                             allowed to use /find, /summary, /stats, /pipeline, /help.
+                             Each gets their own independent review progress —
+                             skipping/applying never touches the owner's data or vice versa.
   SCAN_INTERVAL_MINUTES    — how often to scan (default 30)
   DIGEST_HOUR_UTC          — hour (UTC) for daily digest DM (default 13 = 8am ET)
   REQUIRE_SALARY           — set to "true" to only show roles that list a salary
@@ -45,6 +49,10 @@ log = logging.getLogger("pertern")
 
 TOKEN          = os.getenv("DISCORD_TOKEN", "")
 MY_USER_ID     = int(os.getenv("MY_DISCORD_USER_ID", "0"))
+EXTRA_USER_IDS = {
+    int(uid) for uid in os.getenv("EXTRA_DISCORD_USER_IDS", "").split(",") if uid.strip()
+}
+AUTHORIZED_USER_IDS = {MY_USER_ID} | EXTRA_USER_IDS
 SCAN_INTERVAL  = 30  # minutes — scans at :00 and :30 every hour
 DIGEST_HOUR    = int(os.getenv("DIGEST_HOUR_UTC", "13"))
 REQUIRE_SALARY  = os.getenv("REQUIRE_SALARY", "false").lower() == "true"
@@ -186,19 +194,24 @@ def _title_key(company: str, title: str) -> str:
 # Persistent summary message ID (saved to DB so it survives restarts)
 _SUMMARY_MSG_KEY = "pertern_summary_msg_id"
 
-# Current browse session (one at a time — personal bot)
-_browse: dict = {
-    "jobs":     [],    # list of job dicts in current session
-    "index":    0,     # which job is showing
-    "category": None,  # category filter active
-}
+# Current browse session, one per authorized Discord user (so two people
+# browsing at once never clobber each other's position/category).
+_browse_sessions: dict[int, dict] = {}
+
+
+def _get_browse(user_id: int) -> dict:
+    return _browse_sessions.setdefault(user_id, {
+        "jobs":     [],    # list of job dicts in current session
+        "index":    0,     # which job is showing
+        "category": None,  # category filter active
+    })
 
 
 # ── DB helpers (direct SQL for unreviewed job queries) ────────────────────────
 
-def _db_unreviewed_by_category() -> dict[str, int]:
+def _db_unreviewed_by_category(uid: str | None = None) -> dict[str, int]:
     """Return {category: unreviewed_count} for the summary."""
-    uid = str(MY_USER_ID)
+    uid = uid or str(MY_USER_ID)
     with sqlite3.connect(str(db.DB_PATH)) as conn:
         rows = conn.execute("""
             SELECT COALESCE(NULLIF(j.category, ''), '🔍 Uncategorized'), COUNT(*) FROM jobs j
@@ -211,9 +224,9 @@ def _db_unreviewed_by_category() -> dict[str, int]:
     return {r[0]: r[1] for r in rows}
 
 
-def _db_unreviewed_jobs(category: str | None = None) -> list[dict]:
+def _db_unreviewed_jobs(category: str | None = None, uid: str | None = None) -> list[dict]:
     """Return all unreviewed jobs, optionally filtered to one category."""
-    uid = str(MY_USER_ID)
+    uid = uid or str(MY_USER_ID)
     with sqlite3.connect(str(db.DB_PATH)) as conn:
         conn.row_factory = sqlite3.Row
         if category:
@@ -272,8 +285,8 @@ _FORTUNE_100 = {
 }
 
 
-def _db_total_unreviewed() -> int:
-    uid = str(MY_USER_ID)
+def _db_total_unreviewed(uid: str | None = None) -> int:
+    uid = uid or str(MY_USER_ID)
     with sqlite3.connect(str(db.DB_PATH)) as conn:
         row = conn.execute("""
             SELECT COUNT(*) FROM jobs j
@@ -437,7 +450,7 @@ def _2027_filter(job: dict) -> bool:
 
 # ── Embeds ────────────────────────────────────────────────────────────────────
 
-def _make_job_embed(job: dict, reason: str = "", index: int = 0, total: int = 0, status: str = "") -> discord.Embed:
+def _make_job_embed(job: dict, reason: str = "", index: int = 0, total: int = 0, status: str = "", uid: str | None = None) -> discord.Embed:
     title    = job.get("title", "No Title")
     company  = job.get("company", "Unknown")
     location = job.get("location", "")
@@ -510,7 +523,7 @@ def _make_job_embed(job: dict, reason: str = "", index: int = 0, total: int = 0,
     elif is_rolling:
         em.add_field(name="⏰ Deadline", value="Rolling", inline=True)
     # Company note
-    company_note = db.get_company_note(str(MY_USER_ID), company)
+    company_note = db.get_company_note(uid or str(MY_USER_ID), company)
     if company_note:
         em.add_field(name="🗒️ Your Note", value=company_note[:500], inline=False)
 
@@ -584,9 +597,9 @@ def _next_scan_timestamp() -> str:
     return f"<t:{int(nxt_dt.timestamp())}:R>"
 
 
-def _make_summary_embed(cats: dict[str, int], new_count: int = 0) -> discord.Embed:
+def _make_summary_embed(cats: dict[str, int], new_count: int = 0, uid: str | None = None) -> discord.Embed:
     total      = sum(cats.values())
-    uid        = str(MY_USER_ID)
+    uid        = uid or str(MY_USER_ID)
     total_idx  = db.get_job_count()
     applied    = len(db.get_user_jobs_by_status(uid, "applied"))
     interviews = len(db.get_user_jobs_by_status(uid, "interview"))
@@ -659,7 +672,7 @@ class ApplyNoteModal(discord.ui.Modal, title="Application Note (optional)"):
 
     async def on_submit(self, interaction: discord.Interaction):
         jid = self.job.get("job_id", "")
-        uid = str(MY_USER_ID)
+        uid = str(interaction.user.id)
         db.ensure_user_job(uid, jid)
         db.set_user_status(uid, jid, "applied")
         if self.note.value.strip():
@@ -685,7 +698,7 @@ class SnoozeModal(discord.ui.Modal, title="Snooze this job"):
         except ValueError:
             n = 3
         jid      = self.job.get("job_id", "")
-        uid      = str(MY_USER_ID)
+        uid      = str(interaction.user.id)
         wake_at  = (datetime.datetime.now(timezone.utc) + datetime.timedelta(days=n)).isoformat()
         db.add_reminder(uid, jid, wake_at, message="snooze")
         db.ensure_user_job(uid, jid)
@@ -712,7 +725,7 @@ class RemindModal(discord.ui.Modal, title="Set a reminder"):
             await interaction.response.send_message("Enter a number of days (1-60).", ephemeral=True)
             return
         jid     = self.job.get("job_id", "")
-        uid     = str(MY_USER_ID)
+        uid     = str(interaction.user.id)
         remind_at = (datetime.datetime.now(timezone.utc) + datetime.timedelta(days=n)).isoformat()
         db.add_reminder(uid, jid, remind_at, message="custom")
         await interaction.response.send_message(
@@ -730,17 +743,18 @@ class CompanyNoteModal(discord.ui.Modal, title="Company Note"):
         style=discord.TextStyle.paragraph,
     )
 
-    def __init__(self, job: dict):
+    def __init__(self, job: dict, uid: str):
         super().__init__()
         self.job = job
+        self.uid = uid
         company  = job.get("company", "")
-        existing = db.get_company_note(str(MY_USER_ID), company)
+        existing = db.get_company_note(uid, company)
         if existing:
             self.note.default = existing
 
     async def on_submit(self, interaction: discord.Interaction):
         company = self.job.get("company", "")
-        uid     = str(MY_USER_ID)
+        uid     = self.uid
         db.set_company_note(uid, company, self.note.value)
         if self.note.value.strip():
             await interaction.response.send_message(
@@ -760,9 +774,10 @@ _REVIEWED = {"applied", "skipped", "snoozed", "interview", "offer", "rejected"}
 
 async def _advance_after_mark(interaction: discord.Interaction, marked_status: str):
     """After marking a job, advance to the next unreviewed one."""
-    uid  = str(MY_USER_ID)
-    jobs = _browse["jobs"]
-    idx  = _browse["index"]
+    uid    = str(interaction.user.id)
+    browse = _get_browse(interaction.user.id)
+    jobs   = browse["jobs"]
+    idx    = browse["index"]
 
     next_idx = idx + 1
     while next_idx < len(jobs):
@@ -786,20 +801,22 @@ async def _advance_after_mark(interaction: discord.Interaction, marked_status: s
         )
         await interaction.response.edit_message(embed=em, view=None)
         msg = await interaction.original_response()
-        await _update_summary()
+        if interaction.user.id == MY_USER_ID:
+            await _update_summary()
         await asyncio.sleep(60)
         try:
             await msg.delete()
         except Exception:
             pass
     else:
-        _browse["index"] = next_idx
+        browse["index"] = next_idx
         job    = jobs[next_idx]
         new_uj = db.get_user_job(uid, job.get("job_id", ""))
         new_st = (new_uj or {}).get("status", "")
-        em     = _make_job_embed(job, index=next_idx, total=len(jobs), status=new_st)
+        em     = _make_job_embed(job, index=next_idx, total=len(jobs), status=new_st, uid=uid)
         await interaction.response.edit_message(embed=em, view=BrowseView(job, message=interaction.message))
-        asyncio.create_task(_update_summary())
+        if interaction.user.id == MY_USER_ID:
+            asyncio.create_task(_update_summary())
 
 
 # ── Browse UI ─────────────────────────────────────────────────────────────────
@@ -824,27 +841,28 @@ class BrowseView(discord.ui.View):
                 pass
 
     async def _go(self, interaction: discord.Interaction, new_index: int):
-        jobs = _browse["jobs"]
+        browse = _get_browse(interaction.user.id)
+        jobs = browse["jobs"]
         new_index = max(0, min(len(jobs) - 1, new_index))
-        _browse["index"] = new_index
+        browse["index"] = new_index
         job    = jobs[new_index]
-        uid    = str(MY_USER_ID)
+        uid    = str(interaction.user.id)
         uj     = db.get_user_job(uid, job.get("job_id", ""))
         status = (uj or {}).get("status", "")
-        em     = _make_job_embed(job, index=new_index, total=len(jobs), status=status)
+        em     = _make_job_embed(job, index=new_index, total=len(jobs), status=status, uid=uid)
         view   = BrowseView(job, message=self.message)
         await interaction.response.edit_message(embed=em, view=view)
 
     async def _mark_direct(self, interaction: discord.Interaction, status: str):
         jid = self.job.get("job_id", "")
-        uid = str(MY_USER_ID)
+        uid = str(interaction.user.id)
         db.ensure_user_job(uid, jid)
         db.set_user_status(uid, jid, status)
         await _advance_after_mark(interaction, status)
 
     @discord.ui.button(label="◀ Prev", style=discord.ButtonStyle.secondary, row=0)
     async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._go(interaction, _browse["index"] - 1)
+        await self._go(interaction, _get_browse(interaction.user.id)["index"] - 1)
 
     @discord.ui.button(label="✅ Applied", style=discord.ButtonStyle.success, row=0)
     async def applied_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -852,7 +870,7 @@ class BrowseView(discord.ui.View):
 
     @discord.ui.button(label="▶ Next", style=discord.ButtonStyle.secondary, row=0)
     async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._go(interaction, _browse["index"] + 1)
+        await self._go(interaction, _get_browse(interaction.user.id)["index"] + 1)
 
     @discord.ui.button(label="⏭️ Skip", style=discord.ButtonStyle.danger, row=1)
     async def skip_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -883,10 +901,11 @@ class BrowseView(discord.ui.View):
 
     @discord.ui.button(label="••• More", style=discord.ButtonStyle.secondary, row=1)
     async def more_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid    = str(MY_USER_ID)
+        uid    = str(interaction.user.id)
         uj     = db.get_user_job(uid, self.job.get("job_id", ""))
         status = (uj or {}).get("status", "")
-        em     = _make_job_embed(self.job, index=_browse["index"], total=len(_browse["jobs"]), status=status)
+        browse = _get_browse(interaction.user.id)
+        em     = _make_job_embed(self.job, index=browse["index"], total=len(browse["jobs"]), status=status, uid=uid)
         await interaction.response.edit_message(embed=em, view=MoreView(self.job, message=self.message))
 
 
@@ -913,7 +932,7 @@ class MoreView(discord.ui.View):
 
     async def _mark_direct(self, interaction: discord.Interaction, status: str):
         jid = self.job.get("job_id", "")
-        uid = str(MY_USER_ID)
+        uid = str(interaction.user.id)
         db.ensure_user_job(uid, jid)
         db.set_user_status(uid, jid, status)
         await _advance_after_mark(interaction, status)
@@ -936,10 +955,11 @@ class MoreView(discord.ui.View):
 
     @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary, row=0)
     async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid    = str(MY_USER_ID)
+        uid    = str(interaction.user.id)
         uj     = db.get_user_job(uid, self.job.get("job_id", ""))
         status = (uj or {}).get("status", "")
-        em     = _make_job_embed(self.job, index=_browse["index"], total=len(_browse["jobs"]), status=status)
+        browse = _get_browse(interaction.user.id)
+        em     = _make_job_embed(self.job, index=browse["index"], total=len(browse["jobs"]), status=status, uid=uid)
         await interaction.response.edit_message(embed=em, view=BrowseView(self.job, message=self.message))
 
     @discord.ui.button(label="🔗 Copy Link", style=discord.ButtonStyle.secondary, row=1)
@@ -981,7 +1001,7 @@ class MoreView(discord.ui.View):
 
     @discord.ui.button(label="🗒️ Note", style=discord.ButtonStyle.secondary, row=1)
     async def note_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(CompanyNoteModal(self.job))
+        await interaction.response.send_modal(CompanyNoteModal(self.job, str(interaction.user.id)))
 
     @discord.ui.button(label="⏰ Remind", style=discord.ButtonStyle.secondary, row=2)
     async def remind_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1020,8 +1040,7 @@ class MoreView(discord.ui.View):
 
 # ── Pipeline browse view ─────────────────────────────────────────────────────
 
-def _make_pipeline_embed(job: dict, index: int, total: int) -> discord.Embed:
-    uid    = str(MY_USER_ID)
+def _make_pipeline_embed(job: dict, index: int, total: int, uid: str) -> discord.Embed:
     uj     = db.get_user_job(uid, job.get("job_id", ""))
     status = (uj or {}).get("status", "applied")
     STATUS_LABELS = {
@@ -1072,13 +1091,13 @@ class PipelineView(discord.ui.View):
         return self.jobs[self.index]
 
     async def _refresh(self, interaction: discord.Interaction):
-        em = _make_pipeline_embed(self._current_job(), self.index, len(self.jobs))
+        em = _make_pipeline_embed(self._current_job(), self.index, len(self.jobs), str(interaction.user.id))
         await interaction.response.edit_message(embed=em, view=self)
 
     async def _set_status(self, interaction: discord.Interaction, status: str):
         job = self._current_job()
         jid = job.get("job_id", "")
-        uid = str(MY_USER_ID)
+        uid = str(interaction.user.id)
         db.ensure_user_job(uid, jid)
         db.set_user_status(uid, jid, status)
         await self._refresh(interaction)
@@ -1138,22 +1157,23 @@ class CategorySelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         category = None if self.values[0] == "__all__" else self.values[0]
-        jobs = _db_unreviewed_jobs(category)
+        uid  = str(interaction.user.id)
+        jobs = _db_unreviewed_jobs(category, uid=uid)
         if not jobs:
             await interaction.response.send_message(
                 "No unreviewed jobs in that category right now!", ephemeral=True
             )
             return
-        _browse["jobs"]     = jobs
-        _browse["index"]    = 0
-        _browse["category"] = category
+        browse = _get_browse(interaction.user.id)
+        browse["jobs"]     = jobs
+        browse["index"]    = 0
+        browse["category"] = category
 
-        uid    = str(MY_USER_ID)
         job    = jobs[0]
         uj     = db.get_user_job(uid, job.get("job_id",""))
         status = (uj or {}).get("status","")
         cat_label = category or "All Categories"
-        em = _make_job_embed(job, index=0, total=len(jobs), status=status)
+        em = _make_job_embed(job, index=0, total=len(jobs), status=status, uid=uid)
         em.description = f"📂 **{cat_label}** — {len(jobs)} unreviewed\n◀ ▶ to navigate · ✅ Applied · ⏭️ Skip · ••• More options"
 
         view = BrowseView(job)
@@ -1628,6 +1648,13 @@ def _owner_only(interaction: discord.Interaction) -> bool:
     return interaction.user.id == MY_USER_ID
 
 
+def _authorized(interaction: discord.Interaction) -> bool:
+    """Owner + anyone in EXTRA_DISCORD_USER_IDS. Used for browsing commands
+    (find/summary/stats/pipeline/help) where each authorized user gets their
+    own independent review progress. Admin commands stay _owner_only."""
+    return interaction.user.id in AUTHORIZED_USER_IDS
+
+
 _VERSION = "1.0"
 
 
@@ -1809,13 +1836,13 @@ async def slash_check(interaction: discord.Interaction, company: str = ""):
 
 @tree.command(name="stats", description="Your application pipeline stats")
 async def slash_stats(interaction: discord.Interaction):
-    if not _owner_only(interaction):
+    if not _authorized(interaction):
         await interaction.response.send_message("Personal bot.", ephemeral=True); return
     await interaction.response.defer(ephemeral=True)
 
-    uid        = str(MY_USER_ID)
+    uid        = str(interaction.user.id)
     total_jobs = db.get_job_count()
-    unreviewed = _db_total_unreviewed()
+    unreviewed = _db_total_unreviewed(uid)
     applied    = len(db.get_user_jobs_by_status(uid, "applied"))
     interviews = len(db.get_user_jobs_by_status(uid, "interview"))
     offers     = len(db.get_user_jobs_by_status(uid, "offer"))
@@ -1838,11 +1865,21 @@ async def slash_stats(interaction: discord.Interaction):
 
 @tree.command(name="summary", description="Refresh the summary message")
 async def slash_summary(interaction: discord.Interaction):
-    if not _owner_only(interaction):
+    if not _authorized(interaction):
         await interaction.response.send_message("Personal bot.", ephemeral=True); return
     await interaction.response.defer(ephemeral=True)
-    await _update_summary()
-    await interaction.followup.send("Summary refreshed!", ephemeral=True)
+    if interaction.user.id == MY_USER_ID:
+        # Owner: refresh the one persistent DM feed message.
+        await _update_summary()
+        await interaction.followup.send("Summary refreshed!", ephemeral=True)
+        return
+    # Any other authorized user: their own ephemeral feed, browsing their
+    # own review progress — never touches the owner's persistent DM.
+    uid  = str(interaction.user.id)
+    cats = _db_unreviewed_by_category(uid)
+    em   = _make_summary_embed(cats, uid=uid)
+    view = SummaryView(cats)
+    await interaction.followup.send(embed=em, view=view, ephemeral=True)
 
 
 def _make_pi_embed() -> discord.Embed:
@@ -2278,7 +2315,7 @@ async def slash_errors(interaction: discord.Interaction):
 @tree.command(name="find", description="Search indexed jobs by keyword or company name")
 @discord.app_commands.describe(query="Title, company, or category to search for")
 async def slash_find(interaction: discord.Interaction, query: str):
-    if not _owner_only(interaction):
+    if not _authorized(interaction):
         await interaction.response.send_message("Personal bot.", ephemeral=True); return
     await interaction.response.defer(ephemeral=True)
     results = db.search_jobs(query, limit=50)
@@ -2286,16 +2323,17 @@ async def slash_find(interaction: discord.Interaction, query: str):
         await interaction.followup.send(f"No jobs found matching **{query}**.", ephemeral=True)
         return
 
-    uid = str(MY_USER_ID)
+    uid = str(interaction.user.id)
     job = results[0]
     uj  = db.get_user_job(uid, job.get("job_id", ""))
     status = (uj or {}).get("status", "")
 
-    _browse["jobs"]     = results
-    _browse["index"]    = 0
-    _browse["category"] = f'search: {query}'
+    browse = _get_browse(interaction.user.id)
+    browse["jobs"]     = results
+    browse["index"]    = 0
+    browse["category"] = f'search: {query}'
 
-    em = _make_job_embed(job, index=0, total=len(results), status=status)
+    em = _make_job_embed(job, index=0, total=len(results), status=status, uid=uid)
     em.description = (
         f"🔍 **\"{query}\"** — {len(results)} result{'s' if len(results) != 1 else ''}\n"
         f"◀ ▶ to navigate · ✅ Applied · ⏭️ Skip · ••• More options"
@@ -2365,7 +2403,7 @@ async def slash_companies(
 
 @tree.command(name="help", description="All PerTern slash commands at a glance")
 async def slash_help(interaction: discord.Interaction):
-    if not _owner_only(interaction):
+    if not _authorized(interaction):
         await interaction.response.send_message("Personal bot.", ephemeral=True); return
 
     sections = {
@@ -2509,10 +2547,10 @@ async def slash_log(interaction: discord.Interaction):
 
 @tree.command(name="pipeline", description="Browse and update your applied/interview/offer jobs")
 async def slash_pipeline(interaction: discord.Interaction):
-    if not _owner_only(interaction):
+    if not _authorized(interaction):
         await interaction.response.send_message("Personal bot.", ephemeral=True); return
     await interaction.response.defer(ephemeral=True)
-    uid = str(MY_USER_ID)
+    uid = str(interaction.user.id)
 
     # Gather all tracked jobs ordered by most recent status change
     all_jobs: list[dict] = []
@@ -2549,7 +2587,7 @@ async def slash_pipeline(interaction: discord.Interaction):
     await interaction.followup.send(embed=header_em, ephemeral=True)
 
     # Send browse view as ephemeral so user can dismiss it when done
-    em = _make_pipeline_embed(all_jobs[0], 0, len(all_jobs))
+    em = _make_pipeline_embed(all_jobs[0], 0, len(all_jobs), uid)
     await interaction.followup.send(embed=em, view=PipelineView(all_jobs, index=0), ephemeral=True)
 
 
