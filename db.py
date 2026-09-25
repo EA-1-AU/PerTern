@@ -782,7 +782,9 @@ def add_reminder(user_id: str, job_id: str, remind_at: str, message: str = ""):
 
 
 def get_due_reminders() -> list:
-    now = datetime.datetime.now().isoformat()
+    # remind_at is stored as a UTC isoformat string, so compare against UTC
+    # (a naive local now() skews firing by the server's UTC offset).
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with db_cursor() as cur:
         cur.execute(
             "SELECT r.*, j.title, j.company, j.url FROM reminders r "

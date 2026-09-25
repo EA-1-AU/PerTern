@@ -1249,8 +1249,8 @@ async def _delete_after(msg: discord.Message, delay: float):
         pass
 
 
-async def _get_dm() -> discord.DMChannel:
-    user = await client.fetch_user(MY_USER_ID)
+async def _get_dm(user_id: int | None = None) -> discord.DMChannel:
+    user = await client.fetch_user(user_id or MY_USER_ID)
     return await user.create_dm()
 
 
@@ -1582,20 +1582,23 @@ async def snooze_check_loop():
     """Wake up snoozed jobs and fire custom reminders."""
     try:
         reminders = db.get_due_reminders()
-        uid = str(MY_USER_ID)
         updated = False
         for r in reminders:
+            # Each reminder belongs to whoever set it (owner or an extra
+            # authorized user) — wake/DM that person, not always the owner.
+            uid = str(r.get("user_id") or MY_USER_ID)
             jid = r.get("job_id", "")
             msg = r.get("message", "")
             if msg == "snooze":
                 uj = db.get_user_job(uid, jid)
                 if uj and uj.get("status") == "snoozed":
                     db.set_user_status(uid, jid, "new")
-                    updated = True
+                    if uid == str(MY_USER_ID):
+                        updated = True
             elif msg == "custom":
                 job = db.get_job(jid)
                 if job:
-                    dm = await _get_dm()
+                    dm = await _get_dm(int(uid))
                     em = discord.Embed(
                         title="⏰ Reminder",
                         description=(
