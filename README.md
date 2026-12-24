@@ -184,6 +184,24 @@ Open `bot.py` and edit the `MY_CATEGORIES` and `MY_KEYWORDS` sets near the top t
 
 ---
 
+### Preview the title filter without Discord
+
+Try real titles before changing the whitelist. This optional check reads one page
+from the free daily US sample from The [Jobs API](https://thejobsapi.com/).
+It needs no keys and never saves or sends alerts. Run
+`python -m unittest discover -s tests` for the offline checks.
+
+```python
+import requests
+from scraper.ats import is_internship_title
+
+page = requests.get("https://api.thejobsapi.com/v1/demo/jobs?title=director", timeout=15)
+page.raise_for_status()
+for job in page.json()["jobs"]:
+    if is_internship_title(job["title"]):
+        print(job["title"])
+```
+
 ## Project structure
 
 ```

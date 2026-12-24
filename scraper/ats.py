@@ -30,7 +30,7 @@ _FULLTIME_BLACKLIST = re.compile(
 # (e.g. "Internship Program Manager", "Campus Recruiter — Internships"). These
 # would otherwise pass _INTERN_WHITELIST on the word "internship" alone.
 _INTERN_PROGRAM_STAFF_RE = re.compile(
-    r'\b(internship\s+program\s+(manager|coordinator|lead)|'
+    r'\b((?:internship|technology)\s+program\s+(manager|coordinator|lead|director)|'
     r'campus\s+recruit(er|ing|ment)|university\s+recruit(er|ing|ment)|'
     r'early\s+career\s+recruit(er|ing)|talent\s+acquisition\b.*\bintern(ship)?\s+program)\b',
     re.IGNORECASE,
